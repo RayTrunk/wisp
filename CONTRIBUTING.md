@@ -58,21 +58,17 @@ Changes made end to end by an agent with no verifiable check, no real testing an
 
 ## Performance
 
-Speed is Wisp's main feature, so a change must not make it slower. Measure every change to the dock, the launcher, search, drawing or startup **before and after**, on the same machine.
+Speed is Wisp's main feature, so a change must not make it slower. Measure every change to the dock, the launcher, search, drawing or startup **against `main`**, on the same machine.
 
-1. **Frame timings.** Build the demo with tracing, then capture on `main` and on your branch:
+1. **Compare with `main`.** Run `scripts\bench.ps1 -Perf`. It builds `main` and your checkout with tracing and runs them in turn, three rounds each: the [`measure-perf.ps1`](scripts/measure-perf.ps1) scenarios (morph, typing, slide and idle at 100% and 125% scale) and starts of Wisp Nightly with the taskbar hidden. It waits until the machine is idle before each run, and flags only what differs by more than the noise between runs. Paste `target\bench\summary.md` into the pull request. It takes 15 to 20 minutes.
 
-   ```powershell
-   cargo build --release --example launcher_demo --features perf-trace
-   scripts\measure-perf.ps1 -Phase before   # on main
-   scripts\measure-perf.ps1 -Phase after    # on your branch
-   ```
+2. **Sweep the settings.** For a change to the dock, the launcher or drawing, also run `scripts\bench.ps1 -Sweep`. It goes through every launcher position, autohide, app icon size and gap, the themes, bad config values and each screen. For each it checks the dock's size and place, the space kept for it and the taskbar, and takes a screenshot. Paste `target\bench\sweep\summary.md`, and attach `target\bench\sweep.zip` once you've looked through the screenshots: they show the icons of your open apps.
 
-   It records the morph, typing, slide and idle scenarios at 100% and 125% scale, and saves traces and CPU and memory figures in `target\perf`.
+   Both run Wisp Nightly with a config of their own and never touch yours. They quit any Wisp that's running and start it again at the end. Don't use the keyboard or mouse while they run.
 
-2. **Real latency and memory.** Run [`bench/bench.ps1`](bench/bench.ps1) against your installed build. It measures shortcut to launcher, typing to results, memory and idle CPU from outside the process. Add `-SkipPowerToys` if you don't have PowerToys. Don't touch the keyboard or mouse while it runs.
+3. **Real latency and memory.** Run [`bench/bench.ps1`](bench/bench.ps1) against your installed build. It measures shortcut to launcher, typing to results, memory and idle CPU from outside the process. Add `-SkipPowerToys` if you don't have PowerToys. Don't touch the keyboard or mouse while it runs.
 
-3. **Stress it.** Open and close the launcher fast, sweep the pointer across the dock, and switch virtual desktops quickly, with autohide on and off. Watch for dropped frames, stalls and CPU that stays up.
+4. **Stress it.** Open and close the launcher fast, sweep the pointer across the dock, and switch virtual desktops quickly, with autohide on and off. Watch for dropped frames, stalls and CPU that stays up.
 
 Frames should stay within the display's frame budget (6.9 ms at 144 Hz), and the dock should use almost no CPU when idle. A regression needs a reason worth its cost; look for another way first.
 

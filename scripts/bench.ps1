@@ -29,8 +29,24 @@
   Results: target\bench\summary.md, target\bench\metrics.csv, and the traces
   in target\perf and target\bench\start.
 
+  -Sweep builds your checkout and runs its nightly wisp.exe with its own
+  APPDATA and hide_taskbar = true, then goes through every launcher position x
+  autohide x app icon size x gap, the themes and backdrops, values Wisp must
+  clamp or ignore, and each screen with dock_screen = "pointer". For each it
+  checks the dock's height, the gap below it, the space kept for it, that a
+  maximized window stays above it and that Explorer's taskbar stays hidden,
+  and takes a screenshot. It moves the pointer to reveal an autohide dock, and
+  opens a window titled 'Wisp bench sweep' for the maximized check. Your own
+  config is never touched; the script checks it's the same at the end.
+
+  Results: target\bench\sweep\summary.md, and target\bench\sweep.zip with the
+  screenshots and every measurement, to attach to the pull request.
+
 .EXAMPLE
   scripts\bench.ps1 -Perf
+
+.EXAMPLE
+  scripts\bench.ps1 -Sweep
 
 .EXAMPLE
   # Compare with a tag instead of origin/main, without the start runs.
@@ -39,6 +55,8 @@
 param(
     # Frame timings, startup, CPU, memory and size against main.
     [switch]$Perf,
+    # The dock in every setting: geometry checks and screenshots.
+    [switch]$Sweep,
     # What to compare with. Fetch first if it should be the latest main.
     [string]$Base = 'origin/main',
     # A/B rounds.
@@ -58,10 +76,11 @@ trap { $host.UI.WriteErrorLine("$_"); exit 1 }
 # The summary goes into English pull requests: 1,234.5 on every system.
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 
-if (-not $Perf) {
+if (-not $Perf -and -not $Sweep) {
     Get-Help $PSCommandPath -Detailed
     return
 }
+if ($Perf -and $Sweep) { throw 'Pass -Perf or -Sweep, one at a time.' }
 
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $repo 'target\bench'
@@ -214,6 +233,33 @@ function Stop-Wisp([string]$exe, [hashtable]$environment) {
     }
 }
 
+# A target folder each: in a shared one, cargo copies a binary to
+# target\release only when it rebuilds it, so a fresh build would leave the
+# other tree's binary there.
+$targets = @{ main = Join-Path $out 'target'; branch = Join-Path $repo 'target' }
+
+# Builds a tree and copies its binaries, making sure they're its own.
+function Build-Tree([string]$name, [string]$features, [hashtable]$copies) {
+    $release = Join-Path $targets[$name] 'release'
+    foreach ($from in $copies.Keys) { Remove-Item -LiteralPath (Join-Path $release $from) -ErrorAction SilentlyContinue }
+    $arguments = @('build', '--release', '--quiet', '--target-dir', $targets[$name], '--bin', 'wisp')
+    if ($features) { $arguments += '--features', $features, '--example', 'launcher_demo' }
+    & cargo @arguments
+    if ($LASTEXITCODE) { throw "The $name build failed." }
+    foreach ($from in $copies.Keys) {
+        $file = Join-Path $release $from
+        if (-not (Test-Path -LiteralPath $file)) { throw "The $name build left no $file." }
+        Copy-Item -LiteralPath $file (Join-Path (Join-Path $bin $name) $copies[$from]) -Force
+    }
+}
+
+if ($Sweep) {
+    $sweepFailed = $false
+    . (Join-Path $PSScriptRoot 'bench-sweep.ps1')
+    if ($sweepFailed) { exit 1 }
+    return
+}
+
 # --- Plan ---------------------------------------------------------------------
 
 Push-Location $repo
@@ -282,24 +328,6 @@ try {
             if ($LASTEXITCODE) { throw "Couldn't check out $Base in $baseTree." }
         } finally {
             Pop-Location
-        }
-        # A target folder each: in a shared one, cargo copies a binary to
-        # target\release only when it rebuilds it, so a fresh build would
-        # leave the other tree's binary there.
-        $targets = @{ main = Join-Path $out 'target'; branch = Join-Path $repo 'target' }
-        # Builds a tree and copies its binaries, making sure they're its own.
-        function Build-Tree([string]$name, [string]$features, [hashtable]$copies) {
-            $release = Join-Path $targets[$name] 'release'
-            foreach ($from in $copies.Keys) { Remove-Item -LiteralPath (Join-Path $release $from) -ErrorAction SilentlyContinue }
-            $arguments = @('build', '--release', '--quiet', '--target-dir', $targets[$name], '--bin', 'wisp')
-            if ($features) { $arguments += '--features', $features, '--example', 'launcher_demo' }
-            & cargo @arguments
-            if ($LASTEXITCODE) { throw "The $name build failed." }
-            foreach ($from in $copies.Keys) {
-                $file = Join-Path $release $from
-                if (-not (Test-Path -LiteralPath $file)) { throw "The $name build left no $file." }
-                Copy-Item -LiteralPath $file (Join-Path (Join-Path $bin $name) $copies[$from]) -Force
-            }
         }
         foreach ($name in $builds) {
             Push-Location $trees[$name]
