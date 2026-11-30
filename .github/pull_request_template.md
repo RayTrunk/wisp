@@ -15,7 +15,7 @@ See CONTRIBUTING.md for the full guide.
 
 
 **Performance**
-<!-- Before and after numbers for anything the user sees or waits on, or "Not affected" and why. -->
+<!-- For the dock, launcher, search, drawing or startup: the summary from scripts\bench.ps1 -Perf, and for the dock, launcher or drawing also the one from scripts\bench.ps1 -Sweep, with sweep.zip attached. Otherwise "Not affected" and why. -->
 
 
 **Not tested**
