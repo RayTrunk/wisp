@@ -22,7 +22,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Changes
 
-- With many windows of one app, window previews wrap into more rows and the title list into more columns, instead of hiding the rest behind "+N more". (by @RayTrunk, fixes #146)
+- With many windows of one app, window previews wrap into more rows and the title list into more columns, instead of hiding the rest behind "+N more". (#177, by @RayTrunk, fixes #146)
 - **Transparency** starts at 70, so more of the backdrop shows through. Configs still on the old default of 60 move to 70 once.
 
 ### Fixes
