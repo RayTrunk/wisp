@@ -1546,16 +1546,63 @@ pub fn thumbnail_snap(edges: [f32; 4], scale: f32) -> [f32; 4] {
     edges.map(|edge| (edge * scale).round() / scale)
 }
 
-/// Tile bounds, including the overflow tile when column equals widths.len().
-pub fn thumbnail_rect(widths: &[f32], column: usize, scale: f32) -> [f32; 4] {
-    let left = thumbnail_left(widths, column);
-    let width = widths.get(column).copied().unwrap_or(THUMB_MORE_W);
-    thumbnail_snap([left, THUMB_PAD, left + width, THUMB_PAD + THUMB_TILE_H], scale)
+/// Preview tiles in rows, in popup DIPs before snapping. A row fills up to
+/// the widest the popup may be, then the next row starts below it. The
+/// overflow tile, when there is one, comes last.
+///
+/// The grid only knows a line's length and how lines stack, so a popup
+/// beside a side dock can use it as it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThumbGrid {
+    pub rects: Vec<[f32; 4]>,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Lays out tiles of `widths`, plus the overflow tile with `more`, in rows
+/// no wider than `max_width` DIPs. A tile wider than that gets a row alone.
+pub fn thumbnail_grid(widths: &[f32], more: bool, max_width: f32) -> ThumbGrid {
+    let mut grid = ThumbGrid::default();
+    let (mut x, mut y) = (THUMB_PAD, THUMB_PAD);
+    for width in widths.iter().copied().chain(more.then_some(THUMB_MORE_W)) {
+        if x > THUMB_PAD && x + width + THUMB_PAD > max_width {
+            x = THUMB_PAD;
+            y += THUMB_TILE_H + THUMB_PAD;
+        }
+        grid.rects.push([x, y, x + width, y + THUMB_TILE_H]);
+        x += width + THUMB_PAD;
+        grid.width = grid.width.max(x);
+    }
+    if !grid.rects.is_empty() {
+        grid.height = y + THUMB_TILE_H + THUMB_PAD;
+    }
+    grid
+}
+
+/// The most previews, from the first, that fit in a physical-pixel width and
+/// height, with their grid. Any others go behind the overflow tile. `None`
+/// when not even one fits.
+pub fn thumbnail_fit(widths: &[f32], width: i32, height: i32, scale: f32) -> Option<(usize, ThumbGrid)> {
+    let pixels = |dip: f32| (dip * scale).ceil() as i32;
+    (1..=widths.len()).rev().find_map(|count| {
+        let grid = thumbnail_grid(&widths[..count], count < widths.len(), width as f32 / scale);
+        (pixels(grid.width) <= width && pixels(grid.height) <= height).then_some((count, grid))
+    })
+}
+
+/// Physical-pixel size of a grid's popup.
+pub fn thumbnail_size(grid: &ThumbGrid, scale: f32) -> (i32, i32) {
+    ((grid.width * scale).ceil() as i32, (grid.height * scale).ceil() as i32)
+}
+
+/// Tile bounds, including the overflow tile, snapped to physical pixels.
+pub fn thumbnail_rect(grid: &ThumbGrid, index: usize, scale: f32) -> [f32; 4] {
+    thumbnail_snap(grid.rects.get(index).copied().unwrap_or_default(), scale)
 }
 
 /// Image area shares the tile's snapped edges with rendering and DWM placement.
-pub fn thumbnail_preview_rect(widths: &[f32], column: usize, scale: f32) -> [f32; 4] {
-    let [left, top, right, bottom] = thumbnail_rect(widths, column, scale);
+pub fn thumbnail_preview_rect(grid: &ThumbGrid, index: usize, scale: f32) -> [f32; 4] {
+    let [left, top, right, bottom] = thumbnail_rect(grid, index, scale);
     thumbnail_snap(
         [
             left + THUMB_INSET,
@@ -1568,17 +1615,9 @@ pub fn thumbnail_preview_rect(widths: &[f32], column: usize, scale: f32) -> [f32
 }
 
 /// Close target occupies the title's trailing square.
-pub fn thumbnail_close_rect(widths: &[f32], column: usize, scale: f32) -> [f32; 4] {
-    let [_, top, right, _] = thumbnail_rect(widths, column, scale);
+pub fn thumbnail_close_rect(grid: &ThumbGrid, index: usize, scale: f32) -> [f32; 4] {
+    let [_, top, right, _] = thumbnail_rect(grid, index, scale);
     thumbnail_snap([right - THUMB_TITLE_H, top, right, top + THUMB_TITLE_H], scale)
-}
-
-/// Physical width of the variable-width tiles and optional overflow tile.
-pub fn thumbnail_width(widths: &[f32], more: bool, scale: f32) -> i32 {
-    let dip = widths.iter().sum::<f32>()
-        + if more { THUMB_MORE_W } else { 0.0 }
-        + (widths.len() + usize::from(more) + 1) as f32 * THUMB_PAD;
-    (dip * scale).ceil() as i32
 }
 
 /// Fits a source inside a preview without stretching; zero dimensions have no image.
@@ -1593,11 +1632,6 @@ pub fn preview_fit(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize)
     )
 }
 
-/// Left edge of a tile in popup DIPs, shared by rendering and hit testing.
-pub fn thumbnail_left(widths: &[f32], column: usize) -> f32 {
-    THUMB_PAD + widths.iter().take(column).sum::<f32>() + column as f32 * THUMB_PAD
-}
-
 /// Aspect-derived tile width, bounded for narrow and wide sources.
 pub fn thumbnail_tile_width(w: usize, h: usize) -> f32 {
     if w == 0 || h == 0 {
@@ -1606,37 +1640,63 @@ pub fn thumbnail_tile_width(w: usize, h: usize) -> f32 {
     (THUMB_H * w as f32 / h as f32 + 2.0 * THUMB_INSET).clamp(THUMB_MIN_W, THUMB_MAX_W)
 }
 
-/// Hit testing excludes padding, gaps and the overflow tile.
-pub fn thumbnail_hit(x: f32, y: f32, widths: &[f32], scale: f32) -> Option<usize> {
-    (0..widths.len()).find(|&column| {
-        let [left, top, right, bottom] = thumbnail_rect(widths, column, scale);
+/// The window tile under a point, of the first `tiles` in the grid. Padding,
+/// gaps and the overflow tile hit nothing.
+pub fn thumbnail_hit(x: f32, y: f32, grid: &ThumbGrid, tiles: usize, scale: f32) -> Option<usize> {
+    (0..tiles.min(grid.rects.len())).find(|&index| {
+        let [left, top, right, bottom] = thumbnail_rect(grid, index, scale);
         (left..right).contains(&x) && (top..bottom).contains(&y)
     })
 }
 
 /// Only actual window tiles have a close target; overflow is never actionable.
-pub fn thumbnail_close_hit(x: f32, y: f32, widths: &[f32], column: usize, scale: f32) -> bool {
-    if column >= widths.len() {
+pub fn thumbnail_close_hit(x: f32, y: f32, grid: &ThumbGrid, tiles: usize, index: usize, scale: f32) -> bool {
+    if index >= tiles.min(grid.rects.len()) {
         return false;
     }
-    let [left, top, right, bottom] = thumbnail_close_rect(widths, column, scale);
+    let [left, top, right, bottom] = thumbnail_close_rect(grid, index, scale);
     (left..right).contains(&x) && (top..bottom).contains(&y)
 }
 
-/// Physical-pixel height of a preview popup: one tile plus both paddings.
-pub fn thumbnail_height(scale: f32) -> i32 {
-    ((THUMB_TILE_H + 2.0 * THUMB_PAD) * scale).ceil() as i32
+/// How window titles fill the list: down a column, then the next column to
+/// the right. Columns are balanced, and a second one starts only once the
+/// first fills the height.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListGrid {
+    pub rows: usize,
+    pub columns: usize,
 }
 
-/// How many preview tiles fit in a physical-pixel width, including paddings.
-pub fn thumbnail_columns(available: i32, scale: f32, widths: &[f32]) -> usize {
-    if thumbnail_width(widths, false, scale) <= available {
-        return widths.len();
+impl ListGrid {
+    pub fn cells(self) -> usize {
+        self.rows * self.columns
     }
-    (0..widths.len())
-        .rev()
-        .find(|&n| thumbnail_width(&widths[..n], true, scale) <= available)
-        .unwrap_or(0)
+
+    /// The column and row of the title at `index`.
+    pub fn cell(self, index: usize) -> (usize, usize) {
+        let rows = self.rows.max(1);
+        (index / rows, index % rows)
+    }
+
+    /// The title at a column and row, when that cell is in the grid.
+    pub fn index(self, column: usize, row: usize) -> Option<usize> {
+        (column < self.columns && row < self.rows).then_some(column * self.rows + row)
+    }
+}
+
+/// Lays out `count` titles with at most `max_rows` in a column. Columns are
+/// `column` physical pixels wide, and as many fit as `width` holds, at least
+/// one. Titles beyond the grid's cells go behind "+N more".
+pub fn list_grid(count: usize, max_rows: usize, column: i32, width: i32) -> ListGrid {
+    if count == 0 || max_rows == 0 {
+        return ListGrid::default();
+    }
+    let max_columns = (width / column.max(1)).max(1) as usize;
+    let columns = count.div_ceil(max_rows).min(max_columns);
+    ListGrid {
+        rows: count.div_ceil(columns).min(max_rows),
+        columns,
+    }
 }
 
 /// Whole rows that fit in a physical-pixel height, including both DIP paddings.
@@ -2750,13 +2810,17 @@ mod tests {
     #[test]
     fn preview_geometry_and_close_hits() {
         let widths = [144.0, 260.0];
-        assert_eq!(thumbnail_hit(6.0, 6.0, &widths, 1.0), Some(0));
-        assert_eq!(thumbnail_hit(150.0, 6.0, &widths, 1.0), None);
-        assert_eq!(thumbnail_hit(156.0, 6.0, &widths, 1.0), Some(1));
-        assert_eq!(thumbnail_hit(416.0, 6.0, &widths, 1.0), None);
-        assert_eq!(thumbnail_hit(6.0, 0.0, &widths, 1.0), None);
-        assert!(thumbnail_close_hit(149.0, 7.0, &widths, 0, 1.0));
-        assert!(!thumbnail_close_hit(149.0, 40.0, &widths, 0, 1.0));
+        let grid = thumbnail_grid(&widths, false, f32::MAX);
+        assert_eq!(thumbnail_hit(6.0, 6.0, &grid, 2, 1.0), Some(0));
+        assert_eq!(thumbnail_hit(150.0, 6.0, &grid, 2, 1.0), None);
+        assert_eq!(thumbnail_hit(156.0, 6.0, &grid, 2, 1.0), Some(1));
+        assert_eq!(thumbnail_hit(416.0, 6.0, &grid, 2, 1.0), None);
+        assert_eq!(thumbnail_hit(6.0, 0.0, &grid, 2, 1.0), None);
+        assert!(thumbnail_close_hit(149.0, 7.0, &grid, 2, 0, 1.0));
+        assert!(!thumbnail_close_hit(149.0, 40.0, &grid, 2, 0, 1.0));
+        // One row is as wide and tall as the single row was before.
+        assert_eq!(grid.width, 144.0 + 260.0 + 3.0 * THUMB_PAD);
+        assert_eq!(grid.height, THUMB_TILE_H + 2.0 * THUMB_PAD);
         assert_eq!(thumbnail_tile_width(0, 0), 200.0);
         assert_eq!(thumbnail_tile_width(100, 900), THUMB_MIN_W);
         assert_eq!(thumbnail_tile_width(900, 100), THUMB_MAX_W);
@@ -2769,11 +2833,21 @@ mod tests {
     fn preview_pixels_agree_with_tile_close_and_image_bounds() {
         // Real aspect ratios produce fractional widths even before DPI scaling.
         let widths = [thumbnail_tile_width(1366, 768), thumbnail_tile_width(1024, 768)];
+        // Both on one row, and each on its own row.
+        for grid in [
+            thumbnail_grid(&widths, false, f32::MAX),
+            thumbnail_grid(&widths, false, 1.0),
+        ] {
+            preview_pixels_agree_in(&grid, &widths);
+        }
+    }
+
+    fn preview_pixels_agree_in(grid: &ThumbGrid, widths: &[f32]) {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for column in 0..widths.len() {
-                let tile = thumbnail_rect(&widths, column, scale);
-                let image = thumbnail_preview_rect(&widths, column, scale);
-                let close = thumbnail_close_rect(&widths, column, scale);
+                let tile = thumbnail_rect(grid, column, scale);
+                let image = thumbnail_preview_rect(grid, column, scale);
+                let close = thumbnail_close_rect(grid, column, scale);
                 for edges in [tile, image, close] {
                     for edge in edges {
                         assert!((edge * scale - (edge * scale).round()).abs() < 0.001);
@@ -2787,11 +2861,11 @@ mod tests {
                         let x_dip = x as f32 / scale;
                         let y_dip = y as f32 / scale;
                         assert_eq!(
-                            thumbnail_hit(x_dip, y_dip, &widths, scale) == Some(column),
+                            thumbnail_hit(x_dip, y_dip, grid, widths.len(), scale) == Some(column),
                             (left..right).contains(&x) && (top..bottom).contains(&y)
                         );
                         assert_eq!(
-                            thumbnail_close_hit(x_dip, y_dip, &widths, column, scale),
+                            thumbnail_close_hit(x_dip, y_dip, grid, widths.len(), column, scale),
                             (cl..cr).contains(&x) && (ct..cb).contains(&y)
                         );
                     }
@@ -2807,22 +2881,68 @@ mod tests {
     fn overflow_has_no_tile_or_close_action() {
         let widths = [THUMB_MIN_W, THUMB_MAX_W];
         for scale in [1.0, 1.25, 1.5] {
-            let available = thumbnail_width(&widths[..1], true, scale);
-            let count = thumbnail_columns(available, scale, &widths);
-            assert_eq!(count, 1);
-            let visible = &widths[..count];
-            let [left, top, right, bottom] = thumbnail_rect(visible, count, scale);
-            assert!((right * scale).round() as i32 <= available);
+            // Room for one row only, as wide as a tile and the overflow tile.
+            let (width, height) = thumbnail_size(&thumbnail_grid(&widths[..1], true, f32::MAX), scale);
+            let (count, grid) = thumbnail_fit(&widths, width, height, scale).unwrap();
+            assert_eq!((count, grid.rects.len()), (1, 2));
+            let [left, top, right, bottom] = thumbnail_rect(&grid, count, scale);
+            assert!((right * scale).round() as i32 <= width);
             let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
-            assert_eq!(thumbnail_hit(x, y, visible, scale), None);
-            assert!(!thumbnail_close_hit(right - 1.0, top + 1.0, visible, count, scale));
-            assert_eq!(
-                thumbnail_columns(thumbnail_width(&widths[..1], true, scale) - 1, scale, &widths),
-                0
-            );
+            assert_eq!(thumbnail_hit(x, y, &grid, count, scale), None);
+            assert!(!thumbnail_close_hit(right - 1.0, top + 1.0, &grid, count, count, scale));
+            assert_eq!(thumbnail_fit(&widths, width - 1, height, scale), None);
         }
-        assert_eq!(thumbnail_columns(0, 1.0, &[]), 0);
-        assert!(!thumbnail_close_hit(0.0, 0.0, &[], 0, 1.0));
+        assert_eq!(thumbnail_fit(&[], 1000, 1000, 1.0), None);
+        assert!(!thumbnail_close_hit(0.0, 0.0, &ThumbGrid::default(), 0, 0, 1.0));
+    }
+
+    #[test]
+    fn previews_wrap_into_rows_before_they_overflow() {
+        let widths = [212.0; 7];
+        let row = |n: usize| n as f32 * 212.0 + (n + 1) as f32 * THUMB_PAD;
+        let tall = |rows: usize| rows as f32 * (THUMB_TILE_H + THUMB_PAD) + THUMB_PAD;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let px = |dip: f32| (dip * scale).ceil() as i32;
+            // Three fit across and three rows fit: all seven show, wrapped.
+            let (count, grid) = thumbnail_fit(&widths, px(row(3)), px(tall(3)), scale).unwrap();
+            assert_eq!(count, 7);
+            assert_eq!((grid.width, grid.height), (row(3), tall(3)));
+            let tops: Vec<f32> = grid.rects.iter().map(|r| r[1]).collect();
+            assert_eq!(tops[..3], [THUMB_PAD; 3]);
+            assert_eq!(tops[3], THUMB_PAD + THUMB_TILE_H + THUMB_PAD);
+            assert_eq!(grid.rects[3][0], THUMB_PAD);
+            // Two rows: five windows and "+2 more" in the sixth place.
+            let (count, grid) = thumbnail_fit(&widths, px(row(3)), px(tall(2)), scale).unwrap();
+            assert_eq!((count, grid.rects.len()), (5, 6));
+            assert_eq!(grid.rects[5][2] - grid.rects[5][0], THUMB_MORE_W);
+            // Room for one row is today's single row with overflow.
+            let (count, _) = thumbnail_fit(&widths, px(row(3)), px(tall(1)), scale).unwrap();
+            assert_eq!(count, 2);
+            // Too short for a single row: none.
+            assert_eq!(thumbnail_fit(&widths, px(row(3)), px(tall(1)) - 1, scale), None);
+        }
+    }
+
+    #[test]
+    fn titles_fill_a_column_then_balanced_columns() {
+        // 10 titles fit one column.
+        assert_eq!(list_grid(10, 40, 100, 1000), ListGrid { rows: 10, columns: 1 });
+        // 45 with 40 to a column: two columns of 23.
+        let grid = list_grid(45, 40, 100, 1000);
+        assert_eq!(grid, ListGrid { rows: 23, columns: 2 });
+        assert_eq!(grid.cell(0), (0, 0));
+        assert_eq!(grid.cell(22), (0, 22));
+        assert_eq!(grid.cell(23), (1, 0));
+        assert_eq!(grid.index(1, 0), Some(23));
+        assert_eq!(grid.index(2, 0), None);
+        assert_eq!(grid.index(0, 23), None);
+        // Only two columns fit across: 100 titles fill 2 × 40, the rest overflow.
+        let grid = list_grid(100, 40, 100, 250);
+        assert_eq!((grid, grid.cells()), (ListGrid { rows: 40, columns: 2 }, 80));
+        // A column wider than the room still shows one.
+        assert_eq!(list_grid(5, 40, 300, 100), ListGrid { rows: 5, columns: 1 });
+        assert_eq!(list_grid(5, 0, 100, 1000).cells(), 0);
+        assert_eq!(list_grid(0, 40, 100, 1000).cells(), 0);
     }
 
     #[test]
@@ -2860,14 +2980,17 @@ mod tests {
     #[test]
     fn variable_previews_and_overflow_fit_at_each_dpi() {
         let widths = [144.0, 212.0, 260.0];
+        let width = |n: usize, more: bool| thumbnail_grid(&widths[..n], more, f32::MAX);
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            let full = thumbnail_width(&widths, false, scale);
-            assert_eq!(thumbnail_columns(full, scale, &widths), 3);
-            assert_eq!(thumbnail_columns(full - 1, scale, &widths), 2);
-            let overflow = thumbnail_width(&widths[..1], true, scale);
-            assert_eq!(thumbnail_columns(overflow, scale, &widths), 1);
-            assert!(overflow < thumbnail_width(&widths[..2], false, scale));
-            assert_eq!(thumbnail_columns(0, scale, &widths), 0);
+            // With room for one row only, the old single-row rules hold.
+            let (full, height) = thumbnail_size(&width(3, false), scale);
+            let count = |w: i32| thumbnail_fit(&widths, w, height, scale).map_or(0, |(n, _)| n);
+            assert_eq!(count(full), 3);
+            assert_eq!(count(full - 1), 2);
+            let (overflow, _) = thumbnail_size(&width(1, true), scale);
+            assert_eq!(count(overflow), 1);
+            assert!(overflow < thumbnail_size(&width(2, false), scale).0);
+            assert_eq!(count(0), 0);
         }
     }
 

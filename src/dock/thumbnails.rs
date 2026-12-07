@@ -75,6 +75,8 @@ pub struct Thumbnails {
     pub widths: Vec<f32>,
     /// Number of sources with room in the popup.
     pub visible: usize,
+    /// Where the visible tiles sit, set with the popup's size.
+    pub grid: logic::ThumbGrid,
 }
 
 impl Thumbnails {
@@ -236,7 +238,7 @@ impl Thumbnails {
         let scale = dpi as f32 / 96.0;
         for (column, preview) in self.previews.iter().enumerate() {
             let Some(preview) = preview else { continue };
-            let [left, top, right, bottom] = logic::thumbnail_preview_rect(&self.widths, column, scale);
+            let [left, top, right, bottom] = logic::thumbnail_preview_rect(&self.grid, column, scale);
             let width = ((right - left) * scale).round() as usize;
             let height = ((bottom - top) * scale).round() as usize;
             let (w, h) = logic::preview_fit(preview.size.0, preview.size.1, width, height);

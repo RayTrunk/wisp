@@ -26,7 +26,8 @@ const LOWER: (f32, f32) = (28.0, 48.0);
 
 /// How an app's windows are shown in the hover popup.
 pub enum WindowRows<'a> {
-    Titles,
+    /// Titles in columns.
+    Titles(logic::ListGrid),
     Previews(&'a super::thumbnails::Thumbnails),
 }
 
@@ -461,15 +462,16 @@ impl Renderer {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
-            let previews = match style {
-                WindowRows::Previews(p) => Some(p),
-                WindowRows::Titles => None,
+            let (previews, list) = match style {
+                WindowRows::Previews(p) => (Some(p), logic::ListGrid::default()),
+                WindowRows::Titles(list) => (None, list),
             };
+            // Columns share the width; one column fills it, as before.
+            let column = (size.width - 2.0 * logic::LIST_PAD.0) / list.columns.max(1) as f32;
             let foreground = unsafe { GetForegroundWindow() }.0 as isize;
             for (index, row) in rows.iter().enumerate() {
                 let (mut line, highlight) = if let Some(p) = previews {
-                    let [left, top, right, bottom] =
-                        logic::thumbnail_rect(&p.widths[..targets.len()], index, dpi as f32 / 96.0);
+                    let [left, top, right, bottom] = logic::thumbnail_rect(&p.grid, index, dpi as f32 / 96.0);
                     (
                         rect(
                             left + logic::THUMB_TEXT_OFFSET,
@@ -480,13 +482,10 @@ impl Renderer {
                         rect(left, top, right, bottom),
                     )
                 } else {
-                    let top = logic::LIST_PAD.1 + index as f32 * logic::LIST_ROW;
-                    let line = rect(
-                        logic::LIST_PAD.0,
-                        top,
-                        size.width - logic::LIST_PAD.0,
-                        top + logic::LIST_ROW,
-                    );
+                    let (col, row) = list.cell(index);
+                    let top = logic::LIST_PAD.1 + row as f32 * logic::LIST_ROW;
+                    let left = logic::LIST_PAD.0 + col as f32 * column;
+                    let line = rect(left, top, left + column, top + logic::LIST_ROW);
                     (line, line)
                 };
                 if hover == Some(index) || (previews.is_some() && targets.get(index) == Some(&foreground)) {
@@ -528,7 +527,7 @@ impl Renderer {
                                     .round()
                                     .min(pixels.width.min(pixels.height) as f32)
                                     / scale;
-                                let [left, top, right, bottom] = logic::thumbnail_preview_rect(&p.widths, index, scale);
+                                let [left, top, right, bottom] = logic::thumbnail_preview_rect(&p.grid, index, scale);
                                 let x = (((left + right - icon_size) / 2.0) * scale).round() / scale;
                                 let y = (((top + bottom - icon_size) / 2.0) * scale).round() / scale;
                                 unsafe {
@@ -544,7 +543,7 @@ impl Renderer {
                         }
                         if hover == Some(index) {
                             let [left, top, right, bottom] =
-                                logic::thumbnail_close_rect(&p.widths, index, dpi as f32 / 96.0);
+                                logic::thumbnail_close_rect(&p.grid, index, dpi as f32 / 96.0);
                             if close_hover == Some(index) {
                                 let inset = logic::THUMB_CLOSE_INSET;
                                 unsafe {
@@ -642,7 +641,8 @@ impl Renderer {
         })
     }
 
-    /// The window list's window size in DIPs.
+    /// The window list's size in DIPs as one column: its width fits the
+    /// widest title.
     pub fn measure_windows(&self, rows: &[String]) -> Result<(f32, f32)> {
         let mut width = 0.0f32;
         for row in rows {
