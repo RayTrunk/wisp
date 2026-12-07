@@ -753,6 +753,8 @@ struct State {
     windows_slot: Option<usize>,
     windows_rows: Vec<String>,
     windows_targets: Vec<isize>,
+    /// How the window titles fill the list's columns.
+    windows_list: logic::ListGrid,
     /// Live previews and their fade, owned for the popup's lifetime.
     thumbnails: thumbnails::Thumbnails,
     /// Pointer trajectory for keeping open previews while moving diagonally to them.
@@ -1109,6 +1111,7 @@ impl Dock {
             windows_slot: None,
             windows_rows: Vec::new(),
             windows_targets: Vec::new(),
+            windows_list: logic::ListGrid::default(),
             thumbnails: thumbnails::Thumbnails::new(),
             windows_aim: logic::PointerTrail::default(),
             window_ids: HashMap::new(),
@@ -4096,8 +4099,9 @@ impl State {
         } else {
             anchor.top - gap - (info.rcWork.top + gap)
         };
-        // Previews stay in one horizontal row, so the room beside a side dock
-        // limits how many columns fit.
+        // Previews wrap into rows and titles into columns, within this width
+        // and `available`: the screen's width above a bottom dock, the room
+        // beside a side dock.
         let wide = self.side_popup_width(info.rcWork, gap);
         if self.edge.vertical()
             && !thumbnails
@@ -4115,45 +4119,45 @@ impl State {
         } else {
             self.clear_thumbnails();
         }
-        let capacity = if thumbnails {
-            if logic::thumbnail_height(scale) <= available {
-                logic::thumbnail_columns(wide, scale, &self.thumbnails.widths)
-            } else {
-                0
-            }
-        } else {
-            logic::window_list_rows(available, scale, logic::LIST_PAD.1)
-        };
-        if capacity == 0 {
-            self.hide_windows();
-            return;
-        }
-        if rows.len() > capacity {
-            // Keep the first (most recently used) windows. The final row only
-            // reports the remainder and has no target or hover highlight.
-            let visible = if thumbnails { capacity } else { capacity - 1 };
-            let total = self.item_at(slot).map_or(targets.len(), |item| item.windows.len());
-            rows.truncate(visible);
-            targets.truncate(visible);
-            rows.push(format!("+{} more", total - visible));
-        }
+        // Keep the first (most recently used) windows. The last place only
+        // reports the rest and has no target or hover highlight.
+        let total = self.item_at(slot).map_or(targets.len(), |item| item.windows.len());
         let (width, height) = if thumbnails {
-            let more = rows.len() > targets.len();
-            let tiles = rows.len() - usize::from(more);
-            (
-                logic::thumbnail_width(&self.thumbnails.widths[..tiles], more, scale),
-                logic::thumbnail_height(scale),
-            )
-        } else {
-            let Ok((width, height)) = self.windows_renderer.measure_windows(&rows) else {
+            let Some((tiles, grid)) = logic::thumbnail_fit(&self.thumbnails.widths, wide, available, scale) else {
                 self.hide_windows();
                 return;
             };
-            let width = (width * scale).ceil() as i32;
-            (
-                if self.edge.vertical() { width.min(wide) } else { width },
-                (height * scale).ceil() as i32,
-            )
+            if tiles < rows.len() {
+                rows.truncate(tiles);
+                targets.truncate(tiles);
+                rows.push(format!("+{} more", total - tiles));
+            }
+            let size = logic::thumbnail_size(&grid, scale);
+            self.thumbnails.grid = grid;
+            size
+        } else {
+            let Ok((one_column, _)) = self.windows_renderer.measure_windows(&rows) else {
+                self.hide_windows();
+                return;
+            };
+            let pad = 2.0 * logic::LIST_PAD.0;
+            let column = ((one_column - pad) * scale).ceil() as i32;
+            let max_rows = logic::window_list_rows(available, scale, logic::LIST_PAD.1);
+            let list = logic::list_grid(rows.len(), max_rows, column, wide - (pad * scale).ceil() as i32);
+            if list.cells() == 0 {
+                self.hide_windows();
+                return;
+            }
+            if rows.len() > list.cells() {
+                let visible = list.cells() - 1;
+                rows.truncate(visible);
+                targets.truncate(visible);
+                rows.push(format!("+{} more", total - visible));
+            }
+            self.windows_list = list;
+            let width = (((one_column - pad) * list.columns as f32 + pad) * scale).ceil() as i32;
+            let height = ((list.rows as f32 * logic::LIST_ROW + 2.0 * logic::LIST_PAD.1) * scale).ceil() as i32;
+            (if self.edge.vertical() { width.min(wide) } else { width }, height)
         };
         if width <= 0 {
             self.hide_windows();
@@ -4210,19 +4214,23 @@ impl State {
     /// The window row or preview tile under a popup pointer position.
     fn windows_hit(&self, lp: LPARAM) -> Option<usize> {
         let scale = self.dpi as f32 / 96.0;
+        let (x, y) = ((lp.0 as i16) as f32 / scale, ((lp.0 >> 16) as i16) as f32 / scale);
         if self.window_list_mode == WindowListMode::Thumbnails {
-            return logic::thumbnail_hit(
-                (lp.0 as i16) as f32 / scale,
-                ((lp.0 >> 16) as i16) as f32 / scale,
-                &self.thumbnails.widths[..self.windows_targets.len()],
-                scale,
-            );
+            return logic::thumbnail_hit(x, y, &self.thumbnails.grid, self.windows_targets.len(), scale);
         }
-        let y = ((lp.0 >> 16) as i16) as f32 / scale;
+        // Columns share the popup's width, as the list draws them.
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(self.windows, &mut client) };
+        let columns = self.windows_list.columns.max(1) as f32;
+        let column = (client.right as f32 / scale - 2.0 * logic::LIST_PAD.0) / columns;
+        let col = (x - logic::LIST_PAD.0) / column;
         let row = (y - logic::LIST_PAD.1) / logic::LIST_ROW;
-        (row >= 0.0)
-            .then_some(row as usize)
-            .filter(|&row| row < self.windows_targets.len())
+        if col < 0.0 || row < 0.0 || column <= 0.0 {
+            return None;
+        }
+        self.windows_list
+            .index(col as usize, row as usize)
+            .filter(|&index| index < self.windows_targets.len())
     }
 
     /// The close button beneath the pointer, excluding text and overflow rows.
@@ -4235,7 +4243,8 @@ impl State {
             logic::thumbnail_close_hit(
                 (lp.0 as i16) as f32 / scale,
                 ((lp.0 >> 16) as i16) as f32 / scale,
-                &self.thumbnails.widths,
+                &self.thumbnails.grid,
+                self.windows_targets.len(),
                 row,
                 scale,
             )
@@ -5898,6 +5907,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         windows_hover,
                         windows_close_hover,
                         windows_targets,
+                        windows_list,
                         window_list_mode,
                         thumbnails,
                         ..
@@ -5905,7 +5915,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     let style = if *window_list_mode == WindowListMode::Thumbnails {
                         render::WindowRows::Previews(thumbnails)
                     } else {
-                        render::WindowRows::Titles
+                        render::WindowRows::Titles(*windows_list)
                     };
                     if let Err(error) = windows_renderer.draw_windows(
                         hwnd,
